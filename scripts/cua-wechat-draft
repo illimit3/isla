@@ -1,0 +1,58 @@
+#!/bin/zsh
+# Fast, atomic macOS WeChat draft skill (keeps WeChat focused through Cmd+F -> Paste -> Return -> Paste draft)
+# Usage: cua-wechat-draft "<contact_or_group>" ["<message>"] [--send]
+set -euo pipefail
+
+if [ $# -lt 1 ]; then
+  echo "Usage: cua-wechat-draft <contact_or_group> [message] [--send]" >&2
+  exit 1
+fi
+
+CONTACT="$1"
+MESSAGE="${2:-}"
+AUTO_SEND="0"
+if [ "${3:-}" = "--send" ]; then
+  AUTO_SEND="1"
+fi
+
+open -a WeChat
+sleep 0.5
+
+printf '%s' "$CONTACT" | pbcopy
+osascript <<'EOF'
+tell application "System Events"
+    keystroke "f" using command down
+    delay 0.35
+    keystroke "v" using command down
+    delay 0.8
+    key code 36
+end tell
+EOF
+
+if [ -n "$MESSAGE" ]; then
+  sleep 0.45
+  printf '%s' "$MESSAGE" | pbcopy
+  if [ "$AUTO_SEND" = "1" ]; then
+    osascript <<'EOF'
+tell application "System Events"
+    keystroke "a" using command down
+    delay 0.1
+    keystroke "v" using command down
+    delay 0.3
+    key code 36
+end tell
+EOF
+    echo "OK: Sent message to '${CONTACT}'."
+  else
+    osascript <<'EOF'
+tell application "System Events"
+    keystroke "a" using command down
+    delay 0.1
+    keystroke "v" using command down
+end tell
+EOF
+    echo "OK: Draft filled for '${CONTACT}' (not sent automatically)."
+  fi
+else
+  echo "OK: Opened WeChat chat for '${CONTACT}'."
+fi
