@@ -52,19 +52,16 @@ def sync_to_icloud_notes(
 
     script = f'''
     tell application "Notes"
-        set targetFolder to missing value
         try
-            set targetFolder to folder "{_as_escape(folder_name)}"
+            tell account "iCloud"
+                if not (exists folder "{_as_escape(folder_name)}") then
+                    make new folder with properties {{name:"{_as_escape(folder_name)}"}}
+                end if
+                make new note at folder "{_as_escape(folder_name)}" with properties {{body:"{_as_escape(note_html)}"}}
+            end tell
         on error
-            try
-                set targetFolder to make new folder with properties {{name:"{_as_escape(folder_name)}"}}
-            end try
-        end try
-        if targetFolder is not missing value then
-            make new note at targetFolder with properties {{body:"{_as_escape(note_html)}"}}
-        else
             make new note with properties {{body:"{_as_escape(note_html)}"}}
-        end if
+        end try
     end tell
     '''
     try:
