@@ -295,11 +295,11 @@ def run_radar_sweep(
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_msg},
         ],
-        "max_tokens": 700,
+        "max_tokens": 900,
         "temperature": 0.25,
     }
     if is_local:
-        payload["reasoning_effort"] = "low"
+        payload["reasoning_effort"] = "none"
 
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/v1"):
