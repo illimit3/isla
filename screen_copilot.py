@@ -167,6 +167,7 @@ def capture_active_window(app_hint: str = "", max_w: int = 1024) -> tuple[Image.
         w for w in wins
         if w.get("layer", 0) == 0
         and w.get("is_on_screen", True)
+        and w.get("on_current_space", True)
         and (w.get("app_name") or "") not in PRIVACY_BLOCKLIST
         and (w.get("bounds") or {}).get("width", 0) >= 200
         and (w.get("bounds") or {}).get("height", 0) >= 150
@@ -178,7 +179,7 @@ def capture_active_window(app_hint: str = "", max_w: int = 1024) -> tuple[Image.
     chosen = normal[0]
     if app_hint and app_hint != "Unknown":
         aliases = APP_ALIASES.get(app_hint.lower(), [app_hint.lower()])
-        for w in normal[:6]:
+        for w in normal:
             if any(a in (w.get("app_name") or "").lower() for a in aliases):
                 chosen = w
                 break
