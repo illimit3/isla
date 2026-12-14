@@ -22,6 +22,35 @@ class InteractiveNotchPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Borderless NSTextFieldCell that vertically centers text, placeholder, and cursor with clean horizontal inset.
+class VerticallyCenteredTextFieldCell: NSTextFieldCell {
+    var horizontalPadding: CGFloat = 10
+
+    private func centeredRect(for rect: NSRect) -> NSRect {
+        let inset = rect.insetBy(dx: horizontalPadding, dy: 0)
+        let font = self.font ?? NSFont.systemFont(ofSize: 12.5)
+        let lineHeight = ceil(font.ascender - font.descender + font.leading)
+        let dy = max(0, floor((inset.height - lineHeight) / 2.0))
+        return NSRect(x: inset.origin.x, y: inset.origin.y + dy, width: inset.width, height: lineHeight + 2)
+    }
+
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        return centeredRect(for: super.drawingRect(forBounds: rect))
+    }
+
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        return centeredRect(for: rect)
+    }
+
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: centeredRect(for: rect), in: controlView, editor: textObj, delegate: delegate, event: event)
+    }
+
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor textObj: NSText, delegate: Any?, start selStart: Int, length selLength: Int) {
+        super.select(withFrame: centeredRect(for: rect), in: controlView, editor: textObj, delegate: delegate, start: selStart, length: selLength)
+    }
+}
+
 /// Custom view rendering the authentic boring.notch / DynamicNotchKit concave-ear black notch shape.
 class NotchContainerView: NSView {
     var onClick: (() -> Void)?
@@ -215,11 +244,26 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         }
     }
 
+    private func summaryHeight(forWidth width: CGFloat) -> CGFloat {
+        let text = (currentState.summary ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return 18 }
+        let font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        let rect = (text as NSString).boundingRect(
+            with: NSSize(width: max(120, width), height: 220),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font]
+        )
+        return min(104, max(20, ceil(rect.height) + 4))
+    }
+
     private func expandedSize(showAction: Bool) -> NSSize {
         let topBand = hasHardwareNotch ? notchHeight : 10
         let w = max(470, notchWidth + 250)
-        let h: CGFloat = topBand + (showAction ? 214 : 186)
-        return NSSize(width: w, height: h)
+        let sidePad = topEarRadiusExpanded + 14
+        let textH = summaryHeight(forWidth: w - sidePad * 2)
+        // Compact adaptive height: header(26) + gap(8) + textH + action(24 if shown) + phoneBar(26) + input(30) + bottom(14) + gaps(18)
+        let bodyH: CGFloat = 26 + 8 + textH + (showAction ? 26 : 0) + 10 + 22 + 10 + 30 + 14
+        return NSSize(width: w, height: topBand + bodyH)
     }
 
     private func targetFrame(for size: NSSize) -> NSRect {
@@ -302,7 +346,7 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
 
         summaryLabel = makeLabel(size: 12.5, weight: .regular, color: NSColor(white: 0.90, alpha: 1.0))
         summaryLabel.lineBreakMode = .byWordWrapping
-        summaryLabel.maximumNumberOfLines = 4
+        summaryLabel.maximumNumberOfLines = 6
         container.addSubview(summaryLabel)
 
         actionLabel = makeLabel(size: 11.5, weight: .medium, color: NSColor(calibratedRed: 0.45, green: 0.82, blue: 1.0, alpha: 1.0))
@@ -321,10 +365,18 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         container.addSubview(dismissButton)
 
         inputField = NSTextField(string: "")
+        let centeredCell = VerticallyCenteredTextFieldCell(textCell: "")
+        centeredCell.isEditable = true
+        centeredCell.isSelectable = true
+        centeredCell.isScrollable = true
+        centeredCell.wraps = false
+        centeredCell.lineBreakMode = .byClipping
+        centeredCell.focusRingType = .none
+        inputField.cell = centeredCell
         inputField.placeholderAttributedString = NSAttributedString(
-            string: " 输入问题或指令（带当前屏幕），回车发送...",
+            string: "输入问题或指令（带当前屏幕），回车发送...",
             attributes: [
-                .foregroundColor: NSColor(white: 0.65, alpha: 1.0),
+                .foregroundColor: NSColor(white: 0.62, alpha: 1.0),
                 .font: NSFont.systemFont(ofSize: 12.5),
             ]
         )
@@ -457,30 +509,33 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
             let sidePad = topEarRadiusExpanded + 14
             // Keep content cleanly below the physical camera notch band
             let contentTop = h - (hasHardwareNotch ? notchHeight + 4 : 12)
+            let contentW = w - sidePad * 2
+            let textH = summaryHeight(forWidth: contentW)
 
             expandedDot.frame = NSRect(x: sidePad, y: contentTop - 16, width: 10, height: 10)
-            titleLabel.frame = NSRect(x: sidePad + 18, y: contentTop - 21, width: w - sidePad * 2 - 140, height: 20)
+            titleLabel.frame = NSRect(x: sidePad + 18, y: contentTop - 21, width: contentW - 140, height: 20)
             metaLabel.frame = NSRect(x: w - sidePad - 118, y: contentTop - 20, width: 70, height: 16)
             collapseButton.frame = NSRect(x: w - sidePad - 42, y: contentTop - 22, width: 42, height: 22)
 
-            inputField.frame = NSRect(x: sidePad, y: 14, width: w - sidePad * 2 - 60, height: 28)
-            sendButton.frame = NSRect(x: w - sidePad - 52, y: 15, width: 52, height: 26)
+            inputField.frame = NSRect(x: sidePad, y: 14, width: contentW - 60, height: 30)
+            sendButton.frame = NSRect(x: w - sidePad - 52, y: 16, width: 52, height: 26)
 
             // iPhone Continuity quick actions bar just above inputField
-            let phoneBarY: CGFloat = 48
+            let phoneBarY: CGFloat = 54
             airdropButton.frame = NSRect(x: w - sidePad - 154, y: phoneBarY, width: 66, height: 22)
             syncPhoneButton.frame = NSRect(x: w - sidePad - 82, y: phoneBarY, width: 82, height: 22)
 
+            let summaryTop = contentTop - 32
             if showAction {
-                summaryLabel.frame = NSRect(x: sidePad, y: 104, width: w - sidePad * 2, height: max(40, contentTop - 132))
                 actionLabel.isHidden = false
                 executeButton.isHidden = false
                 dismissButton.isHidden = false
-                actionLabel.frame = NSRect(x: sidePad, y: 80, width: w - sidePad * 2, height: 18)
+                actionLabel.frame = NSRect(x: sidePad, y: phoneBarY + 28, width: contentW, height: 18)
                 executeButton.frame = NSRect(x: sidePad, y: phoneBarY, width: 78, height: 22)
                 dismissButton.frame = NSRect(x: sidePad + 84, y: phoneBarY, width: 52, height: 22)
+                summaryLabel.frame = NSRect(x: sidePad, y: summaryTop - textH, width: contentW, height: textH)
             } else {
-                summaryLabel.frame = NSRect(x: sidePad, y: 78, width: w - sidePad * 2, height: max(48, contentTop - 106))
+                summaryLabel.frame = NSRect(x: sidePad, y: summaryTop - textH, width: contentW, height: textH)
                 actionLabel.isHidden = true
                 executeButton.isHidden = true
                 dismissButton.isHidden = true
