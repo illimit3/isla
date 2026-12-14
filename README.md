@@ -1,9 +1,9 @@
 <div align="center">
 
-# 🏝️ Local Screen Copilot
+# 🏝️ Isla
 
-### **A Living AI Companion Inside Your MacBook Notch**
-**长在 Mac 刘海里的本地多模态桌面助手 — 100% 隐私离线 · 懂你的屏幕 · 记得住你 · 还能帮你动手**
+### **Intelligence, Quietly Living Inside Your MacBook Notch.**
+**Isla for Mac — 长在刘海里的本地多模态桌面助手 · 100% 离线隐私 · 懂你的屏幕 · 记得住你 · 还能帮你动手**
 
 <p>
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-000000?style=for-the-badge&logo=apple&logoColor=white" alt="macOS Apple Silicon" />
@@ -66,8 +66,8 @@
 ### 一键安装 & 启动
 
 ```bash
-git clone https://github.com/illimit3/local-screen-copilot.git
-cd local-screen-copilot
+git clone https://github.com/illimit3/isla.git
+cd isla
 pip install -r requirements.txt
 chmod +x install.sh scripts/cua-wechat-draft
 ./install.sh
@@ -121,6 +121,6 @@ copilot-off      # 🌙 一键收工，彻底清零后台占用
 
 <div align="center">
 
-Made with ❤️ on Apple Silicon · Licensed under **MIT**
+**Isla** · Made with ❤️ on Apple Silicon · Licensed under **MIT**
 
 </div>
