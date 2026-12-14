@@ -4,7 +4,7 @@ import QuartzCore
 
 struct IslandState: Codable {
     var id: String?
-    var status: String        // "idle", "thinking", "notify", "action", "acting", "done"
+    var status: String        // "idle", "thinking", "notify", "action", "acting", "done", "radar"
     var pill_text: String?
     var title: String?
     var summary: String?
@@ -12,6 +12,8 @@ struct IslandState: Codable {
     var can_act: Bool?
     var meta: String?
     var auto_expand: Bool?
+    var airdrop_file: String?
+    var sync_text: String?
 }
 
 class InteractiveNotchPanel: NSPanel {
@@ -99,6 +101,8 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
     private var titleLabel: NSTextField!
     private var metaLabel: NSTextField!
     private var collapseButton: NSButton!
+    private var airdropButton: NSButton!
+    private var syncPhoneButton: NSButton!
     private var summaryLabel: NSTextField!
     private var actionLabel: NSTextField!
     private var executeButton: NSButton!
@@ -110,20 +114,23 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
     private var hasHardwareNotch = false
     private var notchWidth: CGFloat = 186
     private var notchHeight: CGFloat = 34
-    private let earWidth: CGFloat = 72
-    private let topEarRadiusCompact: CGFloat = 10
+    private let idleEarWidth: CGFloat = 20
+    private let activeEarWidth: CGFloat = 38
+    private let topEarRadiusCompact: CGFloat = 8
     private let topEarRadiusExpanded: CGFloat = 15
 
     private var currentState = IslandState(
         id: "init",
         status: "idle",
         pill_text: "守望中",
-        title: "Qwen4 刘海助手已融合",
-        summary: "已无缝贴合 Mac 顶部刘海。点击左右耳翼展开输入指令（附带当前屏幕），按 Esc 或「收起」缩回刘海。",
+        title: "Isla 已就绪",
+        summary: "已无缝贴合顶部刘海。点击展开输入指令、一键隔空投送截图或同步到 iPhone。",
         action_description: nil,
         can_act: false,
         meta: "0 GPU",
-        auto_expand: false
+        auto_expand: false,
+        airdrop_file: nil,
+        sync_text: nil
     )
     private var lastMtime: Date?
     private var collapseTimer: Timer?
@@ -133,6 +140,8 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
     private var stateFile: URL { dataDir.appendingPathComponent("island_state.json") }
     private var decisionFile: URL { dataDir.appendingPathComponent("island_decision.json") }
     private var promptFile: URL { dataDir.appendingPathComponent("island_prompt.json") }
+    private var iphoneActionFile: URL { dataDir.appendingPathComponent("island_iphone_action.json") }
+    private var latestCaptureFile: URL { dataDir.appendingPathComponent("latest_capture.png") }
     private var pidFile: URL { dataDir.appendingPathComponent("island.pid") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -192,20 +201,24 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         notchHeight = 32
     }
 
+    private func isCompactActive() -> Bool {
+        return currentState.status != "idle"
+    }
+
     private func compactSize() -> NSSize {
         if hasHardwareNotch {
-            // Left ear + physical camera notch + right ear + concave flare margins
-            let w = notchWidth + earWidth * 2 + topEarRadiusCompact * 2
+            let ew = isCompactActive() ? activeEarWidth : idleEarWidth
+            let w = notchWidth + ew * 2 + topEarRadiusCompact * 2
             return NSSize(width: w, height: notchHeight)
         } else {
-            return NSSize(width: 244, height: 32)
+            return NSSize(width: isCompactActive() ? 156 : 112, height: 30)
         }
     }
 
     private func expandedSize(showAction: Bool) -> NSSize {
         let topBand = hasHardwareNotch ? notchHeight : 10
-        let w = max(460, notchWidth + 240)
-        let h: CGFloat = topBand + (showAction ? 202 : 164)
+        let w = max(470, notchWidth + 250)
+        let h: CGFloat = topBand + (showAction ? 214 : 186)
         return NSSize(width: w, height: h)
     }
 
@@ -276,6 +289,16 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         collapseButton.target = self
         collapseButton.action = #selector(collapseClicked)
         container.addSubview(collapseButton)
+
+        airdropButton = makePillButton(title: "AirDrop", bg: NSColor(calibratedRed: 0.12, green: 0.48, blue: 0.92, alpha: 0.28), fg: NSColor(calibratedRed: 0.56, green: 0.84, blue: 1.0, alpha: 1.0))
+        airdropButton.target = self
+        airdropButton.action = #selector(airdropClicked)
+        container.addSubview(airdropButton)
+
+        syncPhoneButton = makePillButton(title: "存到 iPhone", bg: NSColor(calibratedRed: 0.20, green: 0.72, blue: 0.45, alpha: 0.26), fg: NSColor(calibratedRed: 0.58, green: 0.95, blue: 0.72, alpha: 1.0))
+        syncPhoneButton.target = self
+        syncPhoneButton.action = #selector(syncPhoneClicked)
+        container.addSubview(syncPhoneButton)
 
         summaryLabel = makeLabel(size: 12.5, weight: .regular, color: NSColor(white: 0.90, alpha: 1.0))
         summaryLabel.lineBreakMode = .byWordWrapping
@@ -360,6 +383,7 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         switch status {
         case "thinking": return NSColor.systemPurple
         case "notify": return NSColor.systemOrange
+        case "radar": return NSColor.systemMint
         case "action": return NSColor.systemYellow
         case "acting": return NSColor.systemTeal
         case "done": return NSColor.systemBlue
@@ -369,16 +393,13 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
 
     private func shortEarStatus(for state: IslandState) -> String {
         switch state.status {
-        case "thinking": return "思考中"
-        case "acting": return "CUA"
-        case "action": return "待确认"
-        case "notify": return "新建议"
-        case "done": return "已完成"
-        default:
-            if let m = state.meta, m.contains("tok/s") {
-                return m.replacingOccurrences(of: " tok/s", with: " t/s")
-            }
-            return "守望中"
+        case "thinking": return "思考"
+        case "acting": return "执行"
+        case "action": return "待定"
+        case "radar": return "雷达"
+        case "notify": return "新机"
+        case "done": return "完成"
+        default: return "✦"
         }
     }
 
@@ -388,18 +409,21 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
 
         if !isExpanded {
             container.topEarRadius = topEarRadiusCompact
-            container.bottomCornerRadius = 14
+            container.bottomCornerRadius = 12
             container.updateNotchPath()
 
-            let pad = topEarRadiusCompact + 10
+            let pad = topEarRadiusCompact + 7
+            let active = isCompactActive()
             leftDot.isHidden = false
-            leftEarLabel.isHidden = false
+            leftEarLabel.isHidden = true
             rightEarLabel.isHidden = false
 
             expandedDot.isHidden = true
             titleLabel.isHidden = true
             metaLabel.isHidden = true
             collapseButton.isHidden = true
+            airdropButton.isHidden = true
+            syncPhoneButton.isHidden = true
             summaryLabel.isHidden = true
             actionLabel.isHidden = true
             executeButton.isHidden = true
@@ -407,9 +431,10 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
             inputField.isHidden = true
             sendButton.isHidden = true
 
-            leftDot.frame = NSRect(x: pad, y: (h - 9) / 2.0, width: 9, height: 9)
-            leftEarLabel.frame = NSRect(x: pad + 14, y: (h - 16) / 2.0, width: 52, height: 16)
-            rightEarLabel.frame = NSRect(x: w - pad - 60, y: (h - 16) / 2.0, width: 60, height: 16)
+            leftDot.frame = NSRect(x: pad, y: (h - 8) / 2.0, width: 8, height: 8)
+            let rw: CGFloat = active ? 30 : 14
+            rightEarLabel.font = NSFont.systemFont(ofSize: active ? 10.5 : 10, weight: .medium)
+            rightEarLabel.frame = NSRect(x: w - pad - rw, y: (h - 14) / 2.0, width: rw, height: 14)
         } else {
             container.topEarRadius = topEarRadiusExpanded
             container.bottomCornerRadius = 24
@@ -423,6 +448,8 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
             titleLabel.isHidden = false
             metaLabel.isHidden = false
             collapseButton.isHidden = false
+            airdropButton.isHidden = false
+            syncPhoneButton.isHidden = false
             summaryLabel.isHidden = false
             inputField.isHidden = false
             sendButton.isHidden = false
@@ -439,16 +466,21 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
             inputField.frame = NSRect(x: sidePad, y: 14, width: w - sidePad * 2 - 60, height: 28)
             sendButton.frame = NSRect(x: w - sidePad - 52, y: 15, width: 52, height: 26)
 
+            // iPhone Continuity quick actions bar just above inputField
+            let phoneBarY: CGFloat = 48
+            airdropButton.frame = NSRect(x: w - sidePad - 154, y: phoneBarY, width: 66, height: 22)
+            syncPhoneButton.frame = NSRect(x: w - sidePad - 82, y: phoneBarY, width: 82, height: 22)
+
             if showAction {
-                summaryLabel.frame = NSRect(x: sidePad, y: 102, width: w - sidePad * 2, height: max(40, contentTop - 130))
+                summaryLabel.frame = NSRect(x: sidePad, y: 104, width: w - sidePad * 2, height: max(40, contentTop - 132))
                 actionLabel.isHidden = false
                 executeButton.isHidden = false
                 dismissButton.isHidden = false
-                actionLabel.frame = NSRect(x: sidePad, y: 78, width: w - sidePad * 2, height: 18)
-                executeButton.frame = NSRect(x: sidePad, y: 48, width: 84, height: 24)
-                dismissButton.frame = NSRect(x: sidePad + 92, y: 48, width: 60, height: 24)
+                actionLabel.frame = NSRect(x: sidePad, y: 80, width: w - sidePad * 2, height: 18)
+                executeButton.frame = NSRect(x: sidePad, y: phoneBarY, width: 78, height: 22)
+                dismissButton.frame = NSRect(x: sidePad + 84, y: phoneBarY, width: 52, height: 22)
             } else {
-                summaryLabel.frame = NSRect(x: sidePad, y: 50, width: w - sidePad * 2, height: max(50, contentTop - 78))
+                summaryLabel.frame = NSRect(x: sidePad, y: 78, width: w - sidePad * 2, height: max(48, contentTop - 106))
                 actionLabel.isHidden = true
                 executeButton.isHidden = true
                 dismissButton.isHidden = true
@@ -481,8 +513,8 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
 
         collapseTimer?.invalidate()
         let userTyping = !inputField.stringValue.isEmpty
-        if isExpanded && !showAction && !userTyping && (state.status == "notify" || state.status == "done") {
-            collapseTimer = Timer.scheduledTimer(withTimeInterval: 14.0, repeats: false) { [weak self] _ in
+        if isExpanded && !showAction && !userTyping && (state.status == "notify" || state.status == "done" || state.status == "radar") {
+            collapseTimer = Timer.scheduledTimer(withTimeInterval: 16.0, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     guard let self = self, self.inputField.stringValue.isEmpty else { return }
                     self.isExpanded = false
@@ -556,6 +588,47 @@ class NotchIslandController: NSObject, NSApplicationDelegate, NSTextFieldDelegat
         currentState.summary = "正在处理指令并调用本地 Qwen4-35B-A3B..."
         currentState.meta = "立即响应"
         applyState(currentState, animate: true)
+    }
+
+    @objc private func airdropClicked() {
+        var items: [Any] = []
+        if let path = currentState.airdrop_file, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            items.append(URL(fileURLWithPath: path))
+        } else if FileManager.default.fileExists(atPath: latestCaptureFile.path) {
+            items.append(latestCaptureFile)
+        } else {
+            let text = "\(currentState.title ?? "Isla")\n\(currentState.summary ?? "")"
+            items.append(text)
+        }
+        if let service = NSSharingService(named: .sendViaAirDrop) {
+            NSApp.activate(ignoringOtherApps: true)
+            service.perform(withItems: items)
+            metaLabel.stringValue = "AirDrop..."
+        } else {
+            metaLabel.stringValue = "AirDrop 不可用"
+        }
+    }
+
+    @objc private func syncPhoneClicked() {
+        let title = currentState.title ?? "Isla 速记"
+        let body = currentState.sync_text ?? currentState.summary ?? ""
+        // 1. Immediate Universal Clipboard (syncs to iPhone automatically)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("\(title)\n\n\(body)", forType: .string)
+
+        // 2. Signal Python watcher to save into iCloud Notes ("Isla 雷达")
+        let payload: [String: String] = [
+            "id": "sync_\(Int(Date().timeIntervalSince1970 * 1000))",
+            "action": "sync_note",
+            "title": title,
+            "body": body,
+            "file": currentState.airdrop_file ?? "",
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload) {
+            try? data.write(to: iphoneActionFile, options: .atomic)
+        }
+        metaLabel.stringValue = "已同步 iPhone ✓"
     }
 
     @objc private func executeClicked() {

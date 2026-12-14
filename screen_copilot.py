@@ -28,7 +28,9 @@ import numpy as np
 from PIL import Image
 
 from cua_executor import is_cua_action_request, run_pi_cua_task
+from iphone_bridge import sync_to_icloud_notes
 from memory_store import AgenticMemoryStore
+from radar_engine import ensure_persona_files, load_soul_text, run_radar_sweep
 
 OMLX_BASE = os.environ.get("OMLX_BASE_URL", "http://127.0.0.1:8000")
 MODEL_ID = os.environ.get("OMLX_MODEL_ID", "Qwen4-35B-A3B-oQ3e-mtp")
@@ -39,6 +41,8 @@ PID_FILE = DATA_DIR / "copilot.pid"
 ISLAND_STATE_FILE = DATA_DIR / "island_state.json"
 ISLAND_DECISION_FILE = DATA_DIR / "island_decision.json"
 ISLAND_PROMPT_FILE = DATA_DIR / "island_prompt.json"
+ISLAND_IPHONE_ACTION_FILE = DATA_DIR / "island_iphone_action.json"
+LATEST_CAPTURE_FILE = DATA_DIR / "latest_capture.png"
 ISLAND_PID_FILE = DATA_DIR / "island.pid"
 
 
@@ -101,23 +105,23 @@ PRIVACY_BLOCKLIST = {
     "SecurityAgent",
 }
 
-SYSTEM_PROMPT = """你是一个运行在用户 macOS 本机上的轻量主动桌面助手（类似 OpenClaw Proactive Copilot），通过本地 Qwen4 多模态模型实时理解用户当前屏幕。
-
-核心原则（非常重要）：
-1. **极度克制，绝不刷屏**：如果用户只是在正常浏览网页、聊天、阅读文档、写普通代码，没有任何明显报错、卡壳、待办提醒或值得帮忙的重复操作，必须返回 `"should_notify": false`。
-2. **只在高价值场景主动出手**：
-   - 终端/IDE 出现明显报错、崩溃、构建失败，给出精准原因与修复建议；
-   - 界面出现需要确认/填写/点击的明确步骤，或你一眼看出用户正在做的事可以帮他一键完成；
-   - 发现明显的效率提升机会或重要提醒（如未保存、配置错误、明显误操作）。
-3. **禁止重复提醒**：不要重复之前已经提醒过的内容。
-4. **安全操作**：只有在存在明确、安全、可逆的 GUI 操作时才把 `can_act` 设为 `true`，且绝不执行删除文件、发送对外消息、转账支付等不可逆高危操作。
+SYSTEM_PROMPT_SUFFIX = """
+核心输出纪律（严格遵守）：
+1. **绝不当复读机**：如果屏幕平淡无奇（普通浏览/常规终端输出），必须返回 `"should_notify": false, "category": "silent"`，绝不要输出“终端正常使用中，无需介入”这类废话。
+2. **只在真正值得探头时返回 `"should_notify": true`**：
+   - `category: "assist"`：终端/IDE 明显报错卡壳，或有明确的一键省事操作；
+   - `category: "share"`：看到值得收藏的硬核论文/精彩图表/可发自媒体或变现的灵感，提议点「AirDrop」甩到 iPhone 或「存到 iPhone」；
+   - `category: "mood"`：仅当环境信号提示“情绪价值预算可用”且用户深夜肝活/连续专注很久/刚解完难题时，偶尔给一句真诚鼓励或应景冷笑话。
+3. **禁止重复提醒**：不要重复之前已经说过的内容。
+4. **安全操作**：只有在存在明确、安全、可逆的 GUI 操作时才把 `can_act` 设为 `true`。
 
 你必须**严格只输出一个 JSON 对象**（不要输出 Markdown 代码块之外的多余文字），格式如下：
 {
   "should_notify": false,
+  "category": "silent",
   "urgency": "low",
   "title": "不超过16字的中文简短标题",
-  "summary": "不超过60字的具体发现与建议",
+  "summary": "不超过65字的具体发现、提案或情绪价值",
   "can_act": false,
   "action_description": "若用户点击确认，将执行什么具体动作（简短中文）",
   "action_plan": {
@@ -130,6 +134,10 @@ SYSTEM_PROMPT = """你是一个运行在用户 macOS 本机上的轻量主动桌
   }
 }
 """
+
+
+def build_system_prompt() -> str:
+    return f"{load_soul_text()}\n\n{SYSTEM_PROMPT_SUFFIX}"
 
 
 def get_frontmost_app() -> tuple[str, str]:
@@ -262,6 +270,7 @@ def analyze_screen(
     force_observe: bool = False,
     user_instruction: str | None = None,
     memory_context: str = "",
+    ambient_context: str = "",
     base_url: str = OMLX_BASE,
     api_key: str = "omlx",
     model_id: str = MODEL_ID,
@@ -276,6 +285,8 @@ def analyze_screen(
         f"当前窗口标题：{win_title or '(无标题)'}\n"
         f"当前时间：{datetime.now().strftime('%H:%M:%S')}\n"
     )
+    if ambient_context:
+        user_text += f"环境氛围信号：{ambient_context}\n"
     if memory_context:
         user_text += f"\n{memory_context}\n"
     if user_instruction:
@@ -291,7 +302,7 @@ def analyze_screen(
         if force_observe:
             user_text += "（本次为首次自检模式：请正常分析当前屏幕内容，并在 summary 中简洁描述你看到了什么以及当前是否有值得提醒或协助的点。）"
         else:
-            user_text += "请判断当前屏幕是否值得主动提醒或协助，严格输出 JSON。"
+            user_text += "请判断当前屏幕是否值得主动探头（assist/share/mood），无高价值内容则严格 silent，输出 JSON。"
 
     # System 1 passive watch uses reasoning_effort="none" (~1-2s, minimal GPU);
     # System 2 user Q&A uses reasoning_effort="low" for deeper reasoning.
@@ -300,7 +311,7 @@ def analyze_screen(
     payload = {
         "model": model_id,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": build_system_prompt()},
             {
                 "role": "user",
                 "content": [
@@ -310,7 +321,7 @@ def analyze_screen(
             },
         ],
         "max_tokens": max_tok,
-        "temperature": 0.2,
+        "temperature": 0.35 if not user_instruction else 0.2,
     }
     if is_local:
         payload["reasoning_effort"] = effort
@@ -470,6 +481,8 @@ def update_island(
     action_description: str = "",
     auto_expand: bool = False,
     event_id: str | None = None,
+    airdrop_file: str | None = None,
+    sync_text: str | None = None,
 ) -> str:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     eid = event_id or f"ev_{int(time.time() * 1000)}"
@@ -483,6 +496,8 @@ def update_island(
         "can_act": can_act,
         "meta": meta,
         "auto_expand": auto_expand,
+        "airdrop_file": airdrop_file or (str(LATEST_CAPTURE_FILE) if LATEST_CAPTURE_FILE.exists() else ""),
+        "sync_text": sync_text or summary,
     }
     tmp = ISLAND_STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -528,6 +543,30 @@ def consume_island_prompt() -> str | None:
         return None
 
 
+def handle_iphone_action() -> None:
+    if not ISLAND_IPHONE_ACTION_FILE.exists():
+        return
+    try:
+        data = json.loads(ISLAND_IPHONE_ACTION_FILE.read_text(encoding="utf-8"))
+        ISLAND_IPHONE_ACTION_FILE.unlink(missing_ok=True)
+    except Exception:
+        ISLAND_IPHONE_ACTION_FILE.unlink(missing_ok=True)
+        return
+    if data.get("action") == "sync_note":
+        title = data.get("title") or "Isla 速记"
+        body = data.get("body") or ""
+        ok, msg = sync_to_icloud_notes(title, body)
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] [iPhone Sync] ok={ok} {msg}", flush=True)
+
+
+RADAR_TRIGGER_HINTS = ("雷达", "扫一下机会", "找点机会", "有什么新机会", "信息差", "run radar", "radar")
+
+
+def is_radar_request(prompt: str) -> bool:
+    low = prompt.lower()
+    return any(k in low for k in RADAR_TRIGGER_HINTS)
+
+
 def append_event(event: dict):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with LOG_FILE.open("a", encoding="utf-8") as f:
@@ -538,11 +577,13 @@ def main():
     parser = argparse.ArgumentParser(description="Local Proactive Screen Copilot (oMLX + cua-driver)")
     parser.add_argument("--poll", type=float, default=3.0, help="Lightweight watcher poll interval in seconds")
     parser.add_argument("--cooldown", type=float, default=30.0, help="Minimum seconds between Qwen4 vision calls")
+    parser.add_argument("--radar-interval", type=float, default=1800.0, help="24h Opportunity Radar heartbeat interval in seconds (0=disable)")
     parser.add_argument("--diff-threshold", type=float, default=6.0, help="Mean grayscale diff (0-255) to trigger analysis")
     parser.add_argument("--once", action="store_true", help="Capture and analyze once, then exit")
     parser.add_argument("--dry-run", action="store_true", help="Do not show macOS popups or execute actions")
     args = parser.parse_args()
 
+    ensure_persona_files()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not args.once:
         PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
@@ -560,28 +601,33 @@ def main():
     last_app_key = None
     last_call_ts = 0.0
     last_poll_ts = 0.0
+    last_mood_ts = 0.0
+    last_radar_ts = time.time() - max(0.0, args.radar_interval - 180.0) if args.radar_interval > 0 else 0.0
+    app_focus_start_ts = time.time()
     offline_streak = 0
     recent_notes: list[str] = []
     provider_cfg = load_provider_config()
     memory = AgenticMemoryStore(DATA_DIR, OMLX_BASE, MODEL_ID)
 
     print(
-        f"[{datetime.now().strftime('%H:%M:%S')}] Screen Copilot started "
-        f"(poll={args.poll}s, cooldown={args.cooldown}s, diff>={args.diff_threshold}, "
+        f"[{datetime.now().strftime('%H:%M:%S')}] Isla Copilot started "
+        f"(poll={args.poll}s, cooldown={args.cooldown}s, radar={args.radar_interval}s, "
         f"long_term_memories={len(memory.active_long_term())})",
         flush=True,
     )
     if not args.dry_run:
         update_island(
             status="idle",
-            pill_text="Qwen4 · 守望中",
-            title="Qwen4 灵动岛助手已就绪",
-            summary="点击胶囊展开后，可直接输入问题或指令（会自动附带当前屏幕画面），回车立即响应。",
-            meta="0 GPU 待机",
-            auto_expand=True,
+            pill_text="Isla · 守望中",
+            title="Isla 已就绪",
+            summary="超紧凑刘海模式 + 24h 信息差雷达 + iPhone 原生联动（AirDrop / iCloud 备忘录 / 提醒事项）。",
+            meta="0 GPU",
+            auto_expand=False,
         )
 
     while running:
+        if not args.once:
+            handle_iphone_action()
         user_prompt = None if args.once else consume_island_prompt()
         now = time.time()
 
@@ -609,6 +655,81 @@ def main():
         ep_kind, ep_base, ep_key, ep_model = resolved
 
         app_name, win_title = get_frontmost_app()
+
+        # --- 24h OPPORTUNITY RADAR (Manual trigger or OpenClaw-style background heartbeat) ---
+        hour_now = datetime.now().hour
+        manual_radar = bool(user_prompt and is_radar_request(user_prompt))
+        auto_radar_due = (
+            not args.once
+            and not user_prompt
+            and args.radar_interval > 0
+            and (now - last_radar_ts) >= args.radar_interval
+            and (8 <= hour_now <= 23)
+        )
+        if manual_radar or auto_radar_due:
+            last_radar_ts = now
+            if manual_radar and not args.dry_run:
+                update_island(
+                    status="radar",
+                    pill_text="雷达巡检",
+                    title="正在扫描 24h 信息差雷达...",
+                    summary="正在抓取 HF Daily Papers / Trending Models / GitHub AI / HN 并由本地 Qwen4 筛选高价值机会...",
+                    meta="雷达",
+                    auto_expand=True,
+                )
+            try:
+                mem_ctx = memory.retrieve_context(query="AI 论文 模型 开源 赚钱 机会", app="Radar", window="")
+                r_res = run_radar_sweep(
+                    base_url=ep_base,
+                    api_key=ep_key,
+                    model_id=ep_model,
+                    is_local=(ep_kind == "local"),
+                    memory_context=mem_ctx,
+                    force_report=manual_radar,
+                )
+                print(
+                    f"[{datetime.now().strftime('%H:%M:%S')}] [Radar] signal={r_res.get('signal')} "
+                    f"fetched={r_res.get('fetched')} unseen={r_res.get('unseen')} "
+                    f"title={r_res.get('title', 'HEARTBEAT_OK')!r}",
+                    flush=True,
+                )
+                if r_res.get("signal"):
+                    r_title = r_res.get("title") or "发现新信息差机会"
+                    r_sum = r_res.get("summary") or ""
+                    r_note = r_res.get("note_markdown") or r_sum
+                    memory.add_short_term("radar", "Radar", r_title, r_sum, trigger_consolidation=True)
+                    if not args.dry_run:
+                        update_island(
+                            status="radar",
+                            pill_text="新机会",
+                            title=f"📡 {r_title}",
+                            summary=r_sum + "（已同步 iPhone 备忘录）",
+                            meta=f"{r_res.get('_tps', 0)} tok/s",
+                            auto_expand=True,
+                            sync_text=r_note,
+                        )
+                elif manual_radar and not args.dry_run:
+                    update_island(
+                        status="idle",
+                        pill_text="守望中",
+                        title="本轮雷达无高价值新机会",
+                        summary=f"已扫描 {r_res.get('fetched', 0)} 条源（新增 {r_res.get('unseen', 0)} 条），暂未发现明显信息差。",
+                        meta="HEARTBEAT_OK",
+                        auto_expand=True,
+                    )
+            except Exception as e:
+                print(f"[warn] radar sweep failed: {e}", flush=True)
+                if manual_radar and not args.dry_run:
+                    update_island(
+                        status="notify",
+                        pill_text="雷达异常",
+                        title="雷达巡检出错",
+                        summary=str(e)[:100],
+                        meta="异常",
+                        auto_expand=True,
+                    )
+            if manual_radar:
+                continue
 
         # --- SYSTEM 2 FAST ROUTE: Actionable CUA task -> Pi Harness + cua-driver ---
         if user_prompt and is_cua_action_request(user_prompt):
@@ -703,6 +824,14 @@ def main():
             continue
 
         app_key = f"{app_name}::{win_title}"
+        if app_key != last_app_key:
+            app_focus_start_ts = now
+        focus_mins = int((now - app_focus_start_ts) // 60)
+        mood_budget_ok = (now - last_mood_ts) >= 3600.0
+        hour_now = datetime.now().hour
+        period = "深夜" if (hour_now >= 23 or hour_now < 6) else ("上午" if hour_now < 12 else ("下午" if hour_now < 18 else "晚上"))
+        ambient_ctx = f"{period}，已在当前窗口连续停留约 {focus_mins} 分钟，情绪价值预算={'可用' if mood_budget_ok else '冷却中(请勿发mood类消息)'}"
+
         diff_score = float(np.mean(np.abs(thumb - last_thumb))) if last_thumb is not None else 999.0
         now = time.time()
         changed = (app_key != last_app_key) or (diff_score >= args.diff_threshold)
@@ -712,13 +841,17 @@ def main():
             if resolved is None:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] Model service not running, skipping vision call.", flush=True)
             else:
+                try:
+                    img.save(LATEST_CAPTURE_FILE, format="PNG")
+                except Exception:
+                    pass
                 last_thumb = thumb
                 last_app_key = app_key
                 last_call_ts = now
                 if not args.dry_run:
                     update_island(
                         status="thinking",
-                        pill_text="Qwen4 · 思考中...",
+                        pill_text="思考",
                         title=f"指令：{user_prompt[:18]}" if user_prompt else "正在分析当前屏幕...",
                         summary=f"正在通过{'本地 oMLX' if ep_kind == 'local' else '云端 API'}结合记忆与屏幕推理...",
                         meta=datetime.now().strftime("%H:%M:%S"),
@@ -736,6 +869,7 @@ def main():
                         force_observe=args.once,
                         user_instruction=user_prompt,
                         memory_context=mem_ctx,
+                        ambient_context=ambient_ctx,
                         base_url=ep_base,
                         api_key=ep_key,
                         model_id=ep_model,
@@ -744,6 +878,13 @@ def main():
                 except Exception as e:
                     print(f"[warn] oMLX analyze failed: {e}", flush=True)
                     result = {"should_notify": bool(user_prompt), "title": "调用出错", "summary": str(e), "error": str(e)}
+
+                # Enforce mood/joke pacing cooldown so Isla stays charming and never spammy
+                if not user_prompt and result.get("category") == "mood":
+                    if not mood_budget_ok:
+                        result["should_notify"] = False
+                    elif result.get("should_notify"):
+                        last_mood_ts = time.time()
 
                 # Record into layered memory (user interactions trigger async selective long-term consolidation)
                 res_title = result.get("title") or ""
