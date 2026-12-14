@@ -42,6 +42,19 @@
 
 ---
 
+## ⚡ 为什么 32GB Mac 也能跑到 50+ tok/s？（推荐本地模型）
+
+本项目默认围绕 **Apple Silicon（实测 M5 32GB）** 调优，推荐黄金组合：
+
+- **推荐模型**：[`mlx-community/Qwen4-35B-A3B-oQ3e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ3e-mtp)
+  - **轻量又聪明**：35B 稀疏 MoE 架构，每次推理仅激活 ~3B 参数，同时完整保留了 **未量化的 BF16 视觉编码器**，看屏幕小字和论文图表依然清晰；
+  - **32GB 内存轻松装下**：混合 3-bit `oQ3e` 量化（磁盘约 **29 GiB**），配合 `oMLX` 的 **SSD N-gram Offload** 把 12.8 GB 查表留在 SSD，常驻内存仅需 **~17.7 GiB**；
+  - **丝滑提速秘诀**：在 [oMLX](https://github.com/jundot/omlx)（`>= v0.8.6`）中开启 **MTP Draft Depth = 2**（内置多词预测头，命中率 80%+）与 **原生 FP16 激活**，在普通 32GB Mac 上实测可达 **50+ tok/s**，首字响应仅 **~0.3 秒**。
+
+> 💡 如果你用的是 16GB/24GB Mac，或者想彻底零本地显存占用，也可以随时通过下方 `provider.json` 切换到任意云端多模态 API。
+
+---
+
 ## 🚀 30 秒上手
 
 ### 环境准备
