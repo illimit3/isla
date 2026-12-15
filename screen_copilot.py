@@ -28,6 +28,8 @@ import numpy as np
 from PIL import Image
 
 from cua_executor import is_cua_action_request, run_pi_cua_task
+from live_cua import Stopped, interruptible_read, route, run_live
+from draft_cua import run_draft
 from iphone_bridge import sync_to_icloud_notes
 from memory_store import AgenticMemoryStore
 from radar_engine import ensure_persona_files, load_soul_text, run_radar_sweep
@@ -401,81 +403,6 @@ APP_ALIASES = {
 }
 
 
-def execute_action_plan(plan: dict, fallback_app: str, title: str = "", summary: str = "") -> str:
-    app_name = (plan or {}).get("app_name") or fallback_app
-    # Fast native route for Apple Notes / iPhone sync (never simulate hotkeys into Notes.app)
-    if app_name.lower() in ("备忘录", "notes") or any(k in (title + summary) for k in ("备忘录", "存到iPhone", "存到 iPhone")):
-        ok, msg = sync_to_icloud_notes(title or "Isla 速记", summary or title or "已保存")
-        return msg if ok else f"原生备忘录写入失败：{msg}"
-
-    steps = (plan or {}).get("steps") or []
-    if not steps:
-        return "无可执行步骤"
-
-    # Resolve target window via cua-driver with CN/EN alias matching
-    wins_res = cua_call("list_windows", {})
-    windows = wins_res.get("windows") or []
-    candidates = APP_ALIASES.get(app_name.lower(), [app_name.lower()])
-    matched = [
-        w for w in windows
-        if any(alias in (w.get("app_name") or "").lower() for alias in candidates)
-    ]
-    if not matched and fallback_app and fallback_app != app_name:
-        fb_cands = APP_ALIASES.get(fallback_app.lower(), [fallback_app.lower()])
-        matched = [
-            w for w in windows
-            if any(alias in (w.get("app_name") or "").lower() for alias in fb_cands)
-        ]
-    if not matched:
-        return f"未找到应用窗口: {app_name}"
-
-    # Prefer main window over secondary/history popups
-    target_win = matched[0]
-    for w in matched:
-        t = w.get("title") or ""
-        if "窗口" in t or t == w.get("app_name"):
-            target_win = w
-            break
-
-    pid = target_win["pid"]
-    wid = target_win["window_id"]
-    executed = 0
-    errors = []
-
-    try:
-        cua_call("bring_to_front", {"pid": pid, "window_id": wid})
-        time.sleep(0.2)
-    except Exception:
-        pass
-
-    for st in steps[:6]:  # hard safety cap: max 6 steps per confirmation
-        stype = st.get("type")
-        try:
-            if stype == "click_query" and st.get("query"):
-                snap = cua_call("get_window_state", {"pid": pid, "window_id": wid, "query": st["query"], "tree_format": "elements"})
-                els = snap.get("elements") or []
-                if els:
-                    tok = els[-1]["element_token"]
-                    cua_call("click", {"pid": pid, "window_id": wid, "element_token": tok})
-                    executed += 1
-                else:
-                    errors.append(f"未找到控件:{st['query']}")
-            elif stype == "type_text" and st.get("text"):
-                cua_call("type_text", {"pid": pid, "window_id": wid, "text": st["text"], "delivery_mode": "foreground"})
-                executed += 1
-            elif stype == "hotkey" and st.get("keys"):
-                cua_call("hotkey", {"pid": pid, "window_id": wid, "keys": st["keys"], "delivery_mode": "foreground"})
-                executed += 1
-        except Exception as e:
-            errors.append(str(e)[:60])
-        time.sleep(0.35)
-
-    msg = f"已在 {target_win.get('app_name')} 执行 {executed}/{len(steps)} 步操作"
-    if errors:
-        msg += f"（提示：{'; '.join(errors)}）"
-    return msg
-
-
 def update_island(
     status: str,
     pill_text: str,
@@ -488,6 +415,8 @@ def update_island(
     event_id: str | None = None,
     airdrop_file: str | None = None,
     sync_text: str | None = None,
+    mark: dict | None = None,
+    interruptible: bool = False,
 ) -> str:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     eid = event_id or f"ev_{int(time.time() * 1000)}"
@@ -501,8 +430,11 @@ def update_island(
         "can_act": can_act,
         "meta": meta,
         "auto_expand": auto_expand,
-        "airdrop_file": airdrop_file or (str(LATEST_CAPTURE_FILE) if LATEST_CAPTURE_FILE.exists() else ""),
+        "airdrop_file": (airdrop_file if airdrop_file is not None else
+                         str(LATEST_CAPTURE_FILE) if LATEST_CAPTURE_FILE.exists() else ""),
         "sync_text": sync_text or summary,
+        "mark": mark,
+        "interruptible": interruptible,
     }
     tmp = ISLAND_STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -520,9 +452,11 @@ def island_running() -> bool:
     return False
 
 
-def wait_island_decision(event_id: str, timeout_s: float = 25.0) -> bool:
+def wait_island_decision(event_id: str, timeout_s: float = 25.0, cancel=None) -> bool:
     deadline = time.time() + timeout_s
     while time.time() < deadline:
+        if cancel and cancel():
+            return False
         if ISLAND_DECISION_FILE.exists():
             try:
                 data = json.loads(ISLAND_DECISION_FILE.read_text(encoding="utf-8"))
@@ -535,17 +469,64 @@ def wait_island_decision(event_id: str, timeout_s: float = 25.0) -> bool:
     return False
 
 
-def consume_island_prompt() -> str | None:
-    if not ISLAND_PROMPT_FILE.exists():
-        return None
+def consume_island_prompt() -> tuple[str | None, dict | None]:
+    # Claim the submitted file before reading so a newer instruction survives.
+    pending = ISLAND_PROMPT_FILE.with_suffix(".reading")
     try:
-        data = json.loads(ISLAND_PROMPT_FILE.read_text(encoding="utf-8"))
-        ISLAND_PROMPT_FILE.unlink(missing_ok=True)
-        prompt = (data.get("prompt") or "").strip()
-        return prompt or None
-    except Exception:
-        ISLAND_PROMPT_FILE.unlink(missing_ok=True)
-        return None
+        ISLAND_PROMPT_FILE.replace(pending)
+    except FileNotFoundError:
+        return None, None
+    try:
+        data = json.loads(pending.read_text(encoding="utf-8"))
+        return (data.get("prompt") or "").strip() or None, data.get("target")
+    except (ValueError, AttributeError, OSError):
+        return None, None
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+STATUS_TITLES = {"success": "操作已核验", "needs_login": "需要登录", "needs_input": "等待正文",
+                 "needs_confirmation": "等待确认", "draft_ready": "已填草稿 · 未发表",
+                 "failed": "操作受阻", "unverified": "结果未核验", "cancelled": "已停止"}
+
+
+def handle_live(prompt, mode, endpoint, target, cancel):
+    title = {"guide": "屏幕标注", "named": "应用操作", "draft": "QQ 空间草稿"}.get(mode, "当前窗口操作")
+
+    def progress(message):
+        update_island("acting", title, title, message, meta="本机", interruptible=True)
+
+    def approve(detail, mark):
+        eid = update_island("action", "确认操作", "请核对标注位置", detail[:140],
+                            action_description="仅执行这一步", can_act=True, auto_expand=True,
+                            mark=mark, interruptible=True, meta="25 秒")
+        return wait_island_decision(eid, cancel=cancel)
+
+    progress("正在读取当前窗口…")
+    if mode == "draft":
+        result = run_draft(prompt, endpoint, PRIVACY_BLOCKLIST, progress, approve, cancel)
+    else:
+        app = None
+        if mode == "named":
+            parsed = re.match(r'^/app\s+(?:"([^"]+)"|(\S+))\s+(.+)$', prompt, re.I)
+            if not parsed:
+                update_island("notify", title, "请输入应用和动作", "例如 /app 访达 点击下载", auto_expand=True)
+                return
+            app, prompt = parsed[1] or parsed[2], parsed[3]
+        if app and route(prompt)[0] == "guide":
+            mode, prompt = route(prompt)
+        result = run_live(prompt, mode == "guide", endpoint, PRIVACY_BLOCKLIST, progress, approve,
+                          cancel, target, app=app)
+    event = {k: v for k, v in result.items() if k not in ("summary", "mark")}
+    event.update(ts=datetime.now().isoformat(timespec="seconds"), mode="live_cua" if mode == "live" else mode)
+    append_event(event)
+    print("[CUA]", json.dumps(event), flush=True)
+    if not cancel():
+        mark = result.get("mark")
+        summary = result["summary"]
+        update_island("done" if result["ok"] else "notify", title,
+                      "已标注 · 9 秒后消失" if mark else STATUS_TITLES.get(result["status"], title), summary,
+                      meta=f"{result['latency_s']}s", auto_expand=True, mark=mark, airdrop_file="")
 
 
 def handle_iphone_action() -> None:
@@ -633,7 +614,18 @@ def main():
     while running:
         if not args.once:
             handle_iphone_action()
-        user_prompt = None if args.once else consume_island_prompt()
+        user_prompt, target = (None, None) if args.once else consume_island_prompt()
+        mode, instruction = route(user_prompt or "")
+        if not mode and user_prompt and is_cua_action_request(user_prompt) and not is_radar_request(user_prompt):
+            mode = "live"
+        if mode == "stop":
+            if not args.dry_run:
+                update_island("idle", "已停止", "已停止", "已清除标注。之前执行的操作不会撤销。")
+            continue
+
+        def cancelled():
+            return not running or ISLAND_PROMPT_FILE.exists()
+
         now = time.time()
 
         # Fast-path: if no manual prompt and poll interval hasn't elapsed, sleep briefly (0.35s)
@@ -647,6 +639,8 @@ def main():
         resolved = resolve_endpoint(provider_cfg)
         if resolved is None:
             offline_streak += 1
+            if user_prompt and not args.dry_run:
+                update_island("notify", "离线", "模型未连接", "指令未执行，请检查 oMLX 服务。", auto_expand=True)
             if not args.once and offline_streak >= 3:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] Model service stopped -> auto-shutting down Dynamic Island and watcher.", flush=True)
                 shutdown_island()
@@ -659,11 +653,21 @@ def main():
         offline_streak = 0
         ep_kind, ep_base, ep_key, ep_model = resolved
 
+        if mode in ("guide", "live", "draft", "named"):
+            if not args.dry_run:
+                if ep_kind == "local":
+                    handle_live(instruction, mode, (ep_base, ep_key, ep_model), target, cancelled)
+                else:
+                    update_island("notify", "仅支持本机", "当前未使用本地模型",
+                                  "请启动 oMLX 并选择本地模式。未向云端发送截图。", auto_expand=True)
+            last_call_ts = time.time()
+            continue
+
         app_name, win_title = get_frontmost_app()
 
         # --- 24h OPPORTUNITY RADAR (Manual trigger or OpenClaw-style background heartbeat) ---
         hour_now = datetime.now().hour
-        manual_radar = bool(user_prompt and is_radar_request(user_prompt))
+        manual_radar = bool(not mode and user_prompt and is_radar_request(user_prompt))
         auto_radar_due = (
             not args.once
             and not user_prompt
@@ -737,7 +741,10 @@ def main():
                 continue
 
         # --- SYSTEM 2 FAST ROUTE: Actionable CUA task -> Pi Harness + cua-driver ---
-        if user_prompt and is_cua_action_request(user_prompt):
+        if user_prompt and mode == "pi":
+            if args.dry_run:
+                continue
+            user_prompt = instruction
             if not omlx_healthy():
                 if not args.dry_run:
                     update_island(
@@ -759,6 +766,7 @@ def main():
                     title=f"pi CUA：{user_prompt[:16]}",
                     summary="已交给 pi Harness + cua-driver 多步闭环执行（AX 优先 + 批处理）...",
                     meta="System 2",
+                    interruptible=True,
                     auto_expand=True,
                 )
             cua_res = run_pi_cua_task(
@@ -766,7 +774,10 @@ def main():
                 memory_context=mem_ctx,
                 front_app=app_name,
                 front_window=win_title,
+                cancel=cancelled,
             )
+            if cancelled():
+                continue
             cua_summary = cua_res.get("summary") or "执行完成。"
             cua_dt = cua_res.get("latency_s", 0)
             memory.add_short_term("action", app_name, win_title, cua_summary, trigger_consolidation=True)
@@ -786,7 +797,7 @@ def main():
                 update_island(
                     status="done" if cua_res.get("ok") else "notify",
                     pill_text="Qwen4 · CUA 完成" if cua_res.get("ok") else "Qwen4 · CUA 提示",
-                    title="CUA 执行完成" if cua_res.get("ok") else "CUA 执行反馈",
+                    title=STATUS_TITLES.get(cua_res.get("status"), "CUA 执行反馈"),
                     summary=cua_summary,
                     meta=f"{cua_dt}s",
                     auto_expand=True,
@@ -866,8 +877,8 @@ def main():
                 if user_prompt:
                     memory.add_short_term("user_prompt", app_name, win_title, user_prompt, trigger_consolidation=False)
                 try:
-                    result = analyze_screen(
-                        img,
+                    result = interruptible_read(
+                        (lambda: not running) if args.once else cancelled, analyze_screen, img,
                         app_name,
                         win_title,
                         recent_notes,
@@ -880,6 +891,8 @@ def main():
                         model_id=ep_model,
                         is_local=(ep_kind == "local"),
                     )
+                except Stopped:
+                    continue
                 except Exception as e:
                     print(f"[warn] oMLX analyze failed: {e}", flush=True)
                     result = {"should_notify": bool(user_prompt), "title": "调用出错", "summary": str(e), "error": str(e)}
@@ -939,21 +952,18 @@ def main():
                                     meta=tps_meta,
                                     auto_expand=True,
                                 )
-                                approved = wait_island_decision(eid, timeout_s=25.0)
+                                approved = wait_island_decision(eid, timeout_s=25.0, cancel=cancelled)
                             else:
                                 approved = ask_user_confirmation(title, summary, action_desc)
-                            if approved:
-                                outcome = execute_action_plan(result["action_plan"], app_name, title=title, summary=summary)
-                                memory.add_short_term("action", app_name, win_title, outcome, trigger_consolidation=True)
-                                update_island(
-                                    status="done",
-                                    pill_text="Qwen4 · 操作完成",
-                                    title="操作已执行",
-                                    summary=outcome,
-                                    meta=datetime.now().strftime("%H:%M:%S"),
-                                    auto_expand=True,
-                                )
-                                append_event({"ts": datetime.now().isoformat(timespec="seconds"), "action_outcome": outcome})
+                            if approved and not cancelled():
+                                # Only the user-visible, approved instruction is eligible.
+                                # Never execute hidden action_plan steps generated from screen text.
+                                if ep_kind == "local":
+                                    handle_live(action_desc, "live", (ep_base, ep_key, ep_model),
+                                                target, cancelled)
+                                else:
+                                    update_island("notify", "仅支持本机", "操作需要本地模型",
+                                                  "没有执行建议操作。", auto_expand=True)
                             else:
                                 update_island(
                                     status="idle",
