@@ -249,20 +249,23 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
 
     private func setupOverlayWindows() {
         for screen in NSScreen.screens {
-            let win = NSWindow(
+            let win = NSPanel(
                 contentRect: screen.frame,
-                styleMask: [.borderless],
+                styleMask: [.borderless, .nonactivatingPanel],
                 backing: .buffered,
                 defer: false
             )
-            win.level = .screenSaver
+            win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 5)
             win.isOpaque = false
             win.backgroundColor = .clear
             win.hasShadow = false
             win.ignoresMouseEvents = true
+            win.hidesOnDeactivate = false
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            win.setFrame(screen.frame, display: true)
 
             let cv = GhostTabView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            cv.wantsLayer = true
             win.contentView = cv
             win.orderFrontRegardless()
             overlayWindows.append((screen, win, cv))

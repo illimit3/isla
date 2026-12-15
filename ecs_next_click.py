@@ -31,16 +31,23 @@ DATA_DIR = Path.home() / ".local" / "share" / "screen-copilot"
 ECS_STORE_FILE = DATA_DIR / "ecs_store.json"
 
 
+STABLE_CONTROL_ROLES = {
+    "AXButton", "AXMenuItem", "AXMenuBarItem", "AXRadioButton",
+    "AXCheckBox", "AXPopUpButton", "AXTabGroup", "AXLink",
+}
+
+
 def _elem_signature(ev: dict) -> str:
     app = (ev.get("app") or "Unknown").strip()
     role = (ev.get("role") or "").strip()
     label = (ev.get("label") or "").strip()
-    if label:
-        return f"{app}|{role}|{label[:32]}"
-    # Spatial grid fallback (48px bucket) for self-drawn UIs like Qt/Canvas
-    gx = int(ev.get("x", 0)) // 48
-    gy = int(ev.get("y", 0)) // 48
-    return f"{app}|grid|{gx},{gy}"
+    # Use stable control labels for buttons/menus; ignore volatile chat/document text
+    if role in STABLE_CONTROL_ROLES and label and len(label) <= 24:
+        return f"{app}|{role}|{label}"
+    # Coarse 120px functional-region bucket so repeated clicks in the same UI zone generalize!
+    gx = int(ev.get("x", 0)) // 120
+    gy = int(ev.get("y", 0)) // 120
+    return f"{app}|{role or 'zone'}|{gx},{gy}"
 
 
 def _display_label(ev: dict) -> str:
