@@ -1,6 +1,7 @@
 # Compiled native binaries (built locally by install.sh)
 CopilotIsland
 SkydiveCapture
+GhostTabHUD
 
 # Python
 __pycache__/
