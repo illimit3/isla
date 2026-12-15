@@ -201,56 +201,79 @@ func inspectElementAt(screenX: CGFloat, screenY: CGFloat) -> ClickedElementInfo 
 // MARK: - Global Controller with Conditional Tab Interception
 
 final class GhostTabController: NSObject, NSApplicationDelegate {
-    private var window: NSWindow!
-    private var canvas: GhostTabView!
+    private var overlayWindows: [(screen: NSScreen, window: NSWindow, canvas: GhostTabView)] = []
     private var redrawTimer: Timer?
     private var eventTap: CFMachPort?
     private var ignoreNextClickUntil: Date = .distantPast
     fileprivate let stateLock = NSLock()
     fileprivate var currentGhostId: String? = nil
 
+    private var primaryScreenHeight: CGFloat {
+        return NSScreen.screens.first?.frame.height ?? 1440
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        setupOverlayWindow()
+        setupOverlayWindows()
         setupEventTap()
         startStdinLoop()
 
         redrawTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            if self.canvas.activeGhost == nil {
+            let anyActive = self.overlayWindows.contains { $0.canvas.activeGhost != nil }
+            if !anyActive {
                 self.stateLock.lock()
                 self.currentGhostId = nil
                 self.stateLock.unlock()
             }
-            self.canvas.needsDisplay = true
+            for item in self.overlayWindows {
+                item.canvas.needsDisplay = true
+            }
         }
 
-        let screen = NSScreen.main ?? NSScreen.screens.first!
+        // Report mouse-cursor's current screen so --demo appears right where the user is looking!
+        let mouseLoc = NSEvent.mouseLocation
+        let activeScreen = NSScreen.screens.first { $0.frame.contains(mouseLoc) } ?? NSScreen.main ?? NSScreen.screens.first!
+        let primaryH = primaryScreenHeight
+        let qx = Int(activeScreen.frame.midX)
+        let qy = Int(primaryH - activeScreen.frame.midY)
         emit([
             "event": "ready",
-            "display_w": Int(screen.frame.width),
-            "display_h": Int(screen.frame.height),
+            "display_w": Int(activeScreen.frame.width),
+            "display_h": Int(activeScreen.frame.height),
+            "center_x": qx,
+            "center_y": qy,
+            "screens": NSScreen.screens.count,
             "tap_enabled": eventTap != nil,
         ])
     }
 
-    private func setupOverlayWindow() {
-        let screen = NSScreen.main ?? NSScreen.screens.first!
-        window = NSWindow(
-            contentRect: screen.frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.level = .screenSaver
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    private func setupOverlayWindows() {
+        for screen in NSScreen.screens {
+            let win = NSWindow(
+                contentRect: screen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.level = .screenSaver
+            win.isOpaque = false
+            win.backgroundColor = .clear
+            win.hasShadow = false
+            win.ignoresMouseEvents = true
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
 
-        canvas = GhostTabView(frame: NSRect(origin: .zero, size: screen.frame.size))
-        window.contentView = canvas
-        window.orderFrontRegardless()
+            let cv = GhostTabView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            win.contentView = cv
+            win.orderFrontRegardless()
+            overlayWindows.append((screen, win, cv))
+        }
+    }
+
+    private func clearAllGhosts() {
+        for item in overlayWindows {
+            item.canvas.activeGhost = nil
+            item.canvas.needsDisplay = true
+        }
     }
 
     fileprivate func emit(_ dict: [String: Any]) {
@@ -306,8 +329,7 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
                     stateLock.unlock()
                     ignoreNextClickUntil = Date().addingTimeInterval(0.65)
                     DispatchQueue.main.async { [weak self] in
-                        self?.canvas.activeGhost = nil
-                        self?.canvas.needsDisplay = true
+                        self?.clearAllGhosts()
                     }
                     emit(["event": "tab_accept", "id": gid])
                     return nil // Swallow Tab so it doesn't leak into the focused app
@@ -316,8 +338,7 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
                     currentGhostId = nil
                     stateLock.unlock()
                     DispatchQueue.main.async { [weak self] in
-                        self?.canvas.activeGhost = nil
-                        self?.canvas.needsDisplay = true
+                        self?.clearAllGhosts()
                     }
                     emit(["event": "ghost_dismiss", "id": gid, "reason": "esc"])
                 } else {
@@ -326,7 +347,7 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
                     currentGhostId = nil
                     stateLock.unlock()
                     DispatchQueue.main.async { [weak self] in
-                        self?.canvas.activeGhost = nil
+                        self?.clearAllGhosts()
                     }
                     emit(["event": "ghost_dismiss", "id": gid, "reason": "typing"])
                 }
@@ -343,7 +364,7 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
 
             if !isSynthetic {
                 DispatchQueue.main.async { [weak self] in
-                    self?.canvas.activeGhost = nil
+                    self?.clearAllGhosts()
                     let info = inspectElementAt(screenX: loc.x, screenY: loc.y)
                     var payload: [String: Any] = [
                         "event": "user_click",
@@ -390,17 +411,22 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        let screen = NSScreen.main ?? NSScreen.screens.first!
-        let sh = screen.frame.height
+        let primaryH = primaryScreenHeight
 
         switch cmd.type {
         case "ghost":
-            guard let id = cmd.id, let x = cmd.x, let y = cmd.y else { return }
+            guard let id = cmd.id, let qx = cmd.x, let qy = cmd.y else { return }
+            clearAllGhosts()
+            // Convert Quartz global (qx, qy) -> AppKit global (qx, primaryH - qy)
+            let globalPt = NSPoint(x: qx, y: primaryH - qy)
+            let target = overlayWindows.first { $0.screen.frame.contains(globalPt) } ?? overlayWindows.first
+            guard let item = target else { return }
+            let localX = globalPt.x - item.screen.frame.origin.x
+            let localY = globalPt.y - item.screen.frame.origin.y
             let bw = max(36, cmd.w ?? 88)
             let bh = max(26, cmd.h ?? 32)
-            // Quartz top-left center (x, y) -> AppKit bottom-left rect
-            let rect = NSRect(x: x - bw / 2.0, y: sh - y - bh / 2.0, width: bw, height: bh)
-            canvas.activeGhost = .init(
+            let rect = NSRect(x: localX - bw / 2.0, y: localY - bh / 2.0, width: bw, height: bh)
+            item.canvas.activeGhost = .init(
                 id: id,
                 rect: rect,
                 label: cmd.label ?? "下一步",
@@ -412,24 +438,29 @@ final class GhostTabController: NSObject, NSApplicationDelegate {
             stateLock.lock()
             currentGhostId = id
             stateLock.unlock()
-            canvas.needsDisplay = true
+            item.canvas.needsDisplay = true
 
         case "accepted":
-            if let x = cmd.x, let y = cmd.y {
-                canvas.pulses.append(.init(center: NSPoint(x: x, y: sh - y), createdAt: Date()))
-                canvas.needsDisplay = true
+            if let qx = cmd.x, let qy = cmd.y {
+                let globalPt = NSPoint(x: qx, y: primaryH - qy)
+                if let item = overlayWindows.first(where: { $0.screen.frame.contains(globalPt) }) ?? overlayWindows.first {
+                    let localPt = NSPoint(x: globalPt.x - item.screen.frame.origin.x, y: globalPt.y - item.screen.frame.origin.y)
+                    item.canvas.pulses.append(.init(center: localPt, createdAt: Date()))
+                    item.canvas.needsDisplay = true
+                }
             }
 
         case "status":
-            canvas.statusPill = cmd.label ?? ""
-            canvas.needsDisplay = true
+            for item in overlayWindows {
+                item.canvas.statusPill = cmd.label ?? ""
+                item.canvas.needsDisplay = true
+            }
 
         case "clear":
-            canvas.activeGhost = nil
+            clearAllGhosts()
             stateLock.lock()
             currentGhostId = nil
             stateLock.unlock()
-            canvas.needsDisplay = true
 
         default:
             break

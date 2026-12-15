@@ -305,8 +305,8 @@ def run_demo():
     try:
         ready = json.loads(proc.stdout.readline())
         dw, dh = ready.get("display_w", 1512), ready.get("display_h", 982)
-        print(f"[IslaTab Demo] HUD ready ({dw}x{dh}, tap={ready.get('tap_enabled')}).", flush=True)
-        cx, cy = dw // 2, dh // 2
+        cx, cy = ready.get("center_x", dw // 2), ready.get("center_y", dh // 2)
+        print(f"[IslaTab Demo] HUD ready ({ready.get('screens', 1)} screens, tap={ready.get('tap_enabled')}).", flush=True)
         send_hud(proc, {"type": "status", "label": "IslaTab Demo · 按 Tab 接受 / Esc 忽略"})
         send_hud(proc, {
             "type": "ghost", "id": "demo_1", "x": cx, "y": cy, "w": 160, "h": 42,
@@ -334,7 +334,7 @@ def run_demo():
         proc.wait(timeout=2)
 
 
-def run_live(threshold: float = 0.78, shadow_only: bool = False):
+def run_live(threshold: float = 0.70, shadow_only: bool = False):
     store = ECSStore()
     proc = subprocess.Popen(
         [str(HUD_BIN)],
@@ -436,7 +436,7 @@ def run_live(threshold: float = 0.78, shadow_only: bool = False):
 
 def main():
     p = argparse.ArgumentParser(description="IslaTab — OS-Level Cursor Tab (ECS + Next-Click Prediction)")
-    p.add_argument("--threshold", type=float, default=0.78, help="Confidence threshold to pop Ghost Tab Box (default: 0.78)")
+    p.add_argument("--threshold", type=float, default=0.70, help="Confidence threshold to pop Ghost Tab Box (default: 0.70)")
     p.add_argument("--shadow", action="store_true", help="Pure silent shadow-learning mode (never show ghost boxes)")
     p.add_argument("--demo", action="store_true", help="Pop an instant Ghost Tab Box demo on screen")
     p.add_argument("--stats", action="store_true", help="Show ECS compression & Next-Click accuracy stats")
