@@ -1,5 +1,6 @@
-# Compiled native binary (built locally by install.sh)
+# Compiled native binaries (built locally by install.sh)
 CopilotIsland
+SkydiveCapture
 
 # Python
 __pycache__/
