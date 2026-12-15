@@ -110,8 +110,8 @@ SYSTEM_PROMPT_SUFFIX = """
 1. **绝不当复读机**：如果屏幕平淡无奇（普通浏览/常规终端输出），必须返回 `"should_notify": false, "category": "silent"`，绝不要输出“终端正常使用中，无需介入”这类废话。
 2. **只在真正值得探头时返回 `"should_notify": true`**：
    - `category: "assist"`：终端/IDE 明显报错卡壳，或有明确的一键省事操作；
-   - `category: "share"`：看到值得收藏的硬核论文/精彩图表/可发自媒体或变现的灵感，提议点「AirDrop」甩到 iPhone 或「存到 iPhone」；
-   - `category: "mood"`：仅当环境信号提示“情绪价值预算可用”且用户深夜肝活/连续专注很久/刚解完难题时，偶尔给一句真诚鼓励或应景冷笑话。
+   - `category: "share"`：看到值得收藏的硬核论文/精彩图表/可发自媒体或变现的灵感，提议点「AirDrop」甩到 iPhone 或「存到 iPhone」——**此类必须把 `can_act` 设为 `false`**（灵动岛自带原生 AirDrop 与存 iPhone 按钮，禁止编造打开备忘录的按键步骤）；
+   - `category: "mood"`：仅当环境信号提示“情绪价值预算可用”且用户深夜肝活/连续专注很久/刚解完难题时，偶尔给一句真诚鼓励或应景冷笑话（`can_act` 必须为 `false`）。
 3. **禁止重复提醒**：不要重复之前已经说过的内容。
 4. **安全操作**：只有在存在明确、安全、可逆的 GUI 操作时才把 `can_act` 设为 `true`。
 
@@ -401,8 +401,13 @@ APP_ALIASES = {
 }
 
 
-def execute_action_plan(plan: dict, fallback_app: str) -> str:
+def execute_action_plan(plan: dict, fallback_app: str, title: str = "", summary: str = "") -> str:
     app_name = (plan or {}).get("app_name") or fallback_app
+    # Fast native route for Apple Notes / iPhone sync (never simulate hotkeys into Notes.app)
+    if app_name.lower() in ("备忘录", "notes") or any(k in (title + summary) for k in ("备忘录", "存到iPhone", "存到 iPhone")):
+        ok, msg = sync_to_icloud_notes(title or "Isla 速记", summary or title or "已保存")
+        return msg if ok else f"原生备忘录写入失败：{msg}"
+
     steps = (plan or {}).get("steps") or []
     if not steps:
         return "无可执行步骤"
@@ -938,7 +943,7 @@ def main():
                             else:
                                 approved = ask_user_confirmation(title, summary, action_desc)
                             if approved:
-                                outcome = execute_action_plan(result["action_plan"], app_name)
+                                outcome = execute_action_plan(result["action_plan"], app_name, title=title, summary=summary)
                                 memory.add_short_term("action", app_name, win_title, outcome, trigger_consolidation=True)
                                 update_island(
                                     status="done",
